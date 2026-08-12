@@ -111,4 +111,6 @@ python3 Skills/alpha-generator/scripts/generate_report.py --ticker AAPL --topic 
 ## Template Location
 
 - Template: `Skills/alpha-generator/templates/report_template.md`
+- Stylesheet: `Skills/alpha-generator/templates/report.css` (navy/gold institutional design system — see `AGENTS.md` "Report template redesign" for the full rationale)
+- Fonts: `Skills/alpha-generator/assets/fonts/` (EB Garamond, Inter — referenced by absolute path in `report.css`; do not delete)
 - Generator script: `Skills/alpha-generator/scripts/generate_report.py`

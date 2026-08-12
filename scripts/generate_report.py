@@ -29,7 +29,7 @@ TEMPLATE_PATH = Path(__file__).parent.parent / "templates" / "report_template.md
 #   1. --output-dir flag (explicit)
 #   2. ALPHA_GENERATOR_OUTPUT_DIR env var (workspace override)
 #   3. Current conversation's workspace (the right place for ephemeral files)
-#   4. /home/workspace/Documents/Reports/ (per AGENTS.md convention)
+#   4. /home/workspace/Documents/Reports/Stock Analysis/ (per-ticker reports; AGENTS.md convention)
 #   5. cwd (last resort)
 #
 # The previous DEFAULT_OUTPUT_DIR was hardcoded to a specific conversation ID
@@ -47,8 +47,8 @@ def _resolve_default_output_dir() -> Path:
         candidate = Path("/home/.z/workspaces") / con_id
         if candidate.exists():
             return candidate
-    # AGENTS.md convention: Documents/Reports/ in the user workspace
-    canonical = Path("/home/workspace/Documents/Reports")
+    # AGENTS.md convention: single-ticker reports live in Documents/Reports/Stock Analysis/
+    canonical = Path("/home/workspace/Documents/Reports/Stock Analysis")
     if canonical.exists():
         return canonical
     return Path.cwd()
@@ -60,6 +60,35 @@ DEFAULT_OUTPUT_DIR = _resolve_default_output_dir()
 INVESTMENT_ANALYST_SCRIPT = (
     Path(__file__).parent.parent.parent / "investment-analyst" / "scripts" / "analyze.py"
 )
+
+def verdict_class(verdict: str) -> str:
+    """Map a free-text verdict (BUY / STRONG SELL / HOLD / TBD / ...) to the
+    CSS class that colors the verdict badge in report.css."""
+    v = (verdict or "").upper()
+    if "BUY" in v:
+        return "is-buy"
+    if "SELL" in v:
+        return "is-sell"
+    return "is-hold"
+
+
+_CONFIDENCE_WORD = re.compile(r"(?i)^\s*(very high|very low|high|medium|low)\b")
+
+
+def normalize_confidence(raw: str) -> str:
+    """The verdict badge has room for a short label (High / Medium / Low).
+    Some mapper paths (esp. v1 prose regex extraction) occasionally capture
+    a whole trailing sentence into the confidence field -- clip it down so
+    the badge doesn't wrap into a two-line paragraph."""
+    text = (raw or "").strip()
+    if not text:
+        return "Medium"
+    m = _CONFIDENCE_WORD.match(text)
+    if m:
+        return m.group(1).title()
+    first_clause = re.split(r"[—\-–.:;\n]", text)[0].strip()
+    return (first_clause[:24] or "Medium")
+
 
 def load_template():
     return Path(TEMPLATE_PATH).read_text()
@@ -78,10 +107,14 @@ def fill_template(ticker, topic, overrides=None):
         "| TBD | TBD | TBD | TBD |"
     )
 
+    verdict = overrides.get("VERDICT", "TBD")
     data = {
         "TICKER": ticker.upper(),
         "TOPIC": topic,
         "DATE": today,
+        "VERDICT": verdict,
+        "CONFIDENCE": normalize_confidence(overrides.get("CONFIDENCE", "Medium")),
+        "VERDICT_CLASS": verdict_class(verdict),
         "EXECUTIVE_SUMMARY": overrides.get(
             "EXECUTIVE_SUMMARY",
             f"Analysis of {ticker} -- {topic}. This report provides a comprehensive "
@@ -124,6 +157,7 @@ def fill_template(ticker, topic, overrides=None):
         "KILLER_PRICE": overrides.get("KILLER_PRICE", "TBD"),
         "KILLER_ASSUMPTIONS": overrides.get("KILLER_ASSUMPTIONS", "Low-probability, high-impact thesis killer."),
         "RISK_MATRIX_ROWS": overrides.get("RISK_MATRIX_ROWS", risk_matrix_default),
+        "OPTIONS_OVERLAY_SECTION": overrides.get("OPTIONS_OVERLAY_SECTION", ""),
         "POSITION_SIZING": overrides.get(
             "POSITION_SIZING",
             "Based on the risk profile and scenario analysis, a weighting of 5-15% "
@@ -135,6 +169,12 @@ def fill_template(ticker, topic, overrides=None):
         "LONG_TERM_CATALYST": overrides.get("LONG_TERM_CATALYST", "Long-term drivers beyond 12 months."),
     }
     data.update(overrides)
+    # Re-derive the badge-facing fields after the override merge: they must
+    # stay short/consistent regardless of what a raw upstream VERDICT/
+    # CONFIDENCE value looked like (mapper regex extraction can occasionally
+    # over-capture a trailing sentence -- see normalize_confidence docstring).
+    data["CONFIDENCE"] = normalize_confidence(data.get("CONFIDENCE"))
+    data["VERDICT_CLASS"] = verdict_class(data.get("VERDICT"))
 
     for key, val in data.items():
         content = content.replace(f"{{{{{key}}}}}", str(val))
@@ -147,17 +187,23 @@ def fill_template(ticker, topic, overrides=None):
 
     return content
 
+REPORT_CSS_PATH = Path(__file__).parent.parent / "templates" / "report.css"
+
+
 def render_markdown_to_pdf(md_content, output_pdf_path):
     md_path = output_pdf_path.with_suffix(".md")
     md_path.write_text(md_content)
 
+    # Page geometry, fonts, and color come entirely from report.css (CSS
+    # @page rules) -- the old `-V geometry:margin=1in` was a LaTeX variable
+    # that pandoc's weasyprint/HTML pipeline silently ignored, and the
+    # `--metadata title=...` line injected a redundant plain-text title
+    # above the template's own masthead. Neither is used anymore.
     cmd = [
         "pandoc", str(md_path),
         "-o", str(output_pdf_path),
         "--pdf-engine=weasyprint",
-        "-V", "geometry:margin=1in",
-        "-V", "fontsize=11pt",
-        "--metadata", f"title={md_path.stem}"
+        "--css", str(REPORT_CSS_PATH),
     ]
     result = subprocess.run(cmd, capture_output=True, text=True)
     if result.returncode != 0:
@@ -178,7 +224,7 @@ _CANDIDATE_PATHS_FOR = lambda ticker, analyst_script: [
     analyst_script.parent.parent / "analysis_results" / f"{ticker.upper()}_analysis.json",
     analyst_script.parent.parent.parent / "analysis_results" / f"{ticker.upper()}_analysis.json",
     Path("/home/workspace/Skills/analysis_results") / f"{ticker.upper()}_analysis.json",
-    Path("/home/workspace/Documents/Reports/investment-analyses") / f"{ticker.upper()}_analysis.json",
+    Path("/home/workspace/Documents/Reports/Stock Analysis/investment-analyses") / f"{ticker.upper()}_analysis.json",
 ]
 
 

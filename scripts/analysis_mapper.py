@@ -352,7 +352,7 @@ def _format_risk_matrix(perspectives: dict, language: str = "en") -> str:
     rows.append(f"| {killer_escaped} | Low | High | High |")
 
     header = (
-        "| Risk | Probability | Impact | Severity |\n"
+        "| Risk | Prob. | Impact | Severity |\n"
         "| --- | --- | --- | --- |"
     )
     return "\n".join([header, *rows]) if rows else f"{header}\n| TBD | TBD | TBD | TBD |"
@@ -1000,14 +1000,170 @@ def _bullets(lines):
     return "; ".join(items[:-1]) + "; and " + items[-1] + "."
 
 
+def _first_sentence(text: str, max_len: int = 180) -> str:
+    """Extract a short lead sentence from a longer narrative paragraph, for use
+    in headings/topic lines where the full paragraph would be too long."""
+    text = (text or "").strip()
+    if not text:
+        return ""
+    m = re.search(r"^(.*?[.!?])(\s|$)", text)
+    sentence = m.group(1).strip() if m else text
+    if len(sentence) > max_len:
+        sentence = sentence[:max_len].rsplit(" ", 1)[0].rstrip(",;: ") + "..."
+    return sentence
+
+
+def _pct_to_bucket(pct):
+    """Map a numeric probability_pct onto the Low/Medium/High enum the risk table expects."""
+    try:
+        pct = float(pct)
+    except (TypeError, ValueError):
+        return "Medium"
+    if pct >= 40:
+        return "High"
+    if pct >= 20:
+        return "Medium"
+    return "Low"
+
+
+def _normalize_v2_shape(syn: dict) -> dict:
+    """Coerce known alternate real-world synthesis shapes onto the schemas.py contract.
+
+    Observed drift (2026-08-01, IONQ_analysis.json — schema_version=2 but not
+    schemas.py-conformant): scenarios came through as a list of
+    {name, probability_pct, price_target, rationale} instead of a dict keyed
+    by base/bear/bull/killer with a "thesis" field, and "action" was absent
+    in favor of a differently-shaped "suggested_action" (entry_strategy
+    instead of entry; key_metric_to_watch lives at the top level of
+    synthesis instead of nested inside action). Without this, _map_v2_structured
+    raises AttributeError on list.get() and silently falls back to a
+    single-pass report that discards the real multi-analyst synthesis.
+    """
+    syn = dict(syn)
+
+    scenarios = syn.get("scenarios")
+    if isinstance(scenarios, list):
+        by_name = {}
+        for s in scenarios:
+            if not isinstance(s, dict):
+                continue
+            name = str(s.get("name", "")).strip().lower()
+            if name not in ("base", "bear", "bull", "killer"):
+                continue
+            by_name[name] = {
+                "probability_pct": s.get("probability_pct", s.get("prob_pct")),
+                "price_target": s.get("price_target"),
+                "thesis": s.get("rationale") or s.get("thesis"),
+            }
+        syn["scenarios"] = by_name
+
+    if not isinstance(syn.get("action"), dict):
+        sact = syn.get("suggested_action")
+        if isinstance(sact, dict):
+            syn["action"] = {
+                "position_size_pct": sact.get("position_size_pct"),
+                "entry": sact.get("entry") or sact.get("entry_strategy"),
+                "stop_loss": sact.get("stop_loss"),
+                "time_horizon": sact.get("time_horizon"),
+                "key_metric_to_watch": sact.get("key_metric_to_watch") or syn.get("key_metric_to_watch"),
+            }
+        elif isinstance(sact, str) and sact.strip():
+            syn["action"] = {"entry": sact.strip()}
+        elif isinstance(syn.get("action"), str) and syn["action"].strip():
+            # Free-form prose in the "action" field itself (e.g. NEE_analysis.json) —
+            # surface it as the entry strategy rather than losing it entirely.
+            syn["action"] = {"entry": syn["action"].strip()}
+        else:
+            syn["action"] = {}
+
+    risks = syn.get("risks")
+    if isinstance(risks, list):
+        norm_risks = []
+        for r in risks:
+            if not isinstance(r, dict) or "risk" in r:
+                norm_risks.append(r)
+                continue
+            norm_risks.append({
+                "risk": r.get("description", "TBD"),
+                "probability": _pct_to_bucket(r.get("probability_pct")),
+                "impact": r.get("impact", "Medium"),
+                "severity": r.get("severity", "Medium"),
+            })
+        syn["risks"] = norm_risks
+
+    catalysts = syn.get("catalysts")
+    if isinstance(catalysts, dict):
+        syn["catalysts"] = {
+            k: ("; ".join(str(x).rstrip(".;") for x in v) if isinstance(v, list) else v)
+            for k, v in catalysts.items()
+        }
+
+    overlay = syn.get("options_overlay")
+    if isinstance(overlay, dict):
+        syn["options_overlay"] = [
+            {"strategy": label.replace("_", " ").title(), "structure": text, "when_to_use": "", "risk_warning": ""}
+            for label, text in overlay.items() if text
+        ]
+    elif isinstance(overlay, list):
+        # Alternate item shape (IONQ_analysis.json): "name"/"rationale" instead of
+        # "strategy"/"when_to_use". Normalize per-item, keep already-conformant items as-is.
+        syn["options_overlay"] = [
+            o if (isinstance(o, dict) and "strategy" in o) else {
+                "strategy": o.get("name", "Options overlay"),
+                "structure": o.get("structure", ""),
+                "when_to_use": o.get("when_to_use") or o.get("rationale", ""),
+                "risk_warning": o.get("risk_warning", "Standard options risk"),
+            }
+            for o in overlay if isinstance(o, dict)
+        ]
+
+    return syn
+
+
+def _normalize_context_shape(ctx: dict) -> dict:
+    """Flatten a known alternate real-world context shape (IONQ_analysis.json,
+    2026-08-01): "price" and "valuation" came through as nested objects
+    ({"price": {"current_price": ..., "ytd_return_pct": ..., "52_week_low": ...,
+    "52_week_high": ...}}) instead of the flat context.price / context.ytd_return_pct
+    / context.week52_low / context.week52_high fields _map_v2_structured expects.
+
+    Key-name drift (2026-08-09, WDC): the same nested "price" object shows up with
+    spelled-out keys ("fifty_two_week_low" / "fifty_two_week_high") instead of
+    "52_week_low" / "52_week_high" -- check both variants, since upstream JSON key
+    names drift per-run even when schema_version doesn't change.
+
+    Flat-shape key-name drift (2026-08-12, TLN): context.price is already a flat
+    number (not nested), but the 52-week fields are flat top-level keys named
+    "week_52_low" / "week_52_high" (underscore between "week" and "52") instead
+    of the "week52_low" / "week52_high" _map_v2_structured expects. This is
+    independent of the nested-price case above, so check it unconditionally.
+    """
+    ctx = dict(ctx)
+    price = ctx.get("price")
+    if isinstance(price, dict):
+        ctx.setdefault("ytd_return_pct", price.get("ytd_return_pct"))
+        ctx.setdefault("week52_low", price.get("52_week_low", price.get("fifty_two_week_low")))
+        ctx.setdefault("week52_high", price.get("52_week_high", price.get("fifty_two_week_high")))
+        ctx["price"] = price.get("current_price")
+    ctx.setdefault("week52_low", ctx.get("week_52_low"))
+    ctx.setdefault("week52_high", ctx.get("week_52_high"))
+    valuation = ctx.get("valuation")
+    if isinstance(valuation, dict):
+        ctx.setdefault("market_cap_usd", valuation.get("market_cap_usd"))
+        ctx.setdefault("pe_ttm", valuation.get("pe_ttm"))
+    return ctx
+
+
 def _map_v2_structured(analysis: dict, ticker: str) -> Dict[str, Any]:
     """Fast dict-access path for schema_version >= 2."""
     ctx = analysis.get("context") or {}
     if not isinstance(ctx, dict):
         ctx = {}
+    ctx = _normalize_context_shape(ctx)
     syn = analysis.get("synthesis") or {}
     if not isinstance(syn, dict):
         syn = {}
+    syn = _normalize_v2_shape(syn)
     persp = analysis.get("perspectives") or {}
 
     scenarios = syn.get("scenarios") or {}
@@ -1015,8 +1171,18 @@ def _map_v2_structured(analysis: dict, ticker: str) -> Dict[str, Any]:
     catalysts = syn.get("catalysts") or {}
     risks     = syn.get("risks") or []
     verdict   = (syn.get("verdict") or "").strip()
-    confidence = (syn.get("confidence") or "Medium").strip()
+    # "conviction" is an alternate field name for confidence seen on some
+    # synthesis shapes (WDC/TLN analysis JSONs, 2026-08-12) where "confidence"
+    # is absent entirely.
+    confidence = (syn.get("confidence") or syn.get("conviction") or "Medium").strip()
     one_line  = (syn.get("one_line_summary") or "").strip()
+    # Some synthesis shapes (WDC/TLN, 2026-08-12) omit one_line_summary but carry
+    # the same narrative under "bottom_line" or "thesis" instead. Without this,
+    # TOPIC/EXECUTIVE_SUMMARY silently fall back to generic boilerplate even
+    # though a real synthesis narrative exists.
+    narrative_fallback = ""
+    if not one_line:
+        narrative_fallback = str(syn.get("bottom_line") or syn.get("thesis") or "").strip()
     num_analysts = sum(
         1 for v in persp.values()
         if isinstance(v, dict) and "error" not in v
@@ -1030,6 +1196,8 @@ def _map_v2_structured(analysis: dict, ticker: str) -> Dict[str, Any]:
     ]
     if one_line:
         exec_lines.append(one_line)
+    elif narrative_fallback:
+        exec_lines.append(narrative_fallback)
     conv_dist = syn.get("conviction_distribution") or {}
     if conv_dist:
         exec_lines.append(
@@ -1059,7 +1227,7 @@ def _map_v2_structured(analysis: dict, ticker: str) -> Dict[str, Any]:
             f"| {r.get('impact', 'Medium')} | {r.get('severity', 'Medium')} |"
         )
     risk_header = (
-        "| Risk | Probability | Impact | Severity |\n"
+        "| Risk | Prob. | Impact | Severity |\n"
         "| --- | --- | --- | --- |"
     )
     risk_matrix_rows = "\n".join([risk_header, *risk_rows]) if risk_rows else f"{risk_header}\n| TBD | TBD | TBD | TBD |"
@@ -1068,14 +1236,22 @@ def _map_v2_structured(analysis: dict, ticker: str) -> Dict[str, Any]:
     pos_pct = action.get("position_size_pct")
     if pos_pct is None:
         pos_str = "0%" if verdict.upper() in ("SELL", "STRONG SELL") else "TBD"
-    else:
+    elif isinstance(pos_pct, (int, float)):
         pos_str = f"{pos_pct}%"
+    else:
+        # Some synthesis runs put a full prose description here instead of a number
+        # (e.g. IONQ_analysis.json's "2-3% speculative sleeve..."); don't glue a stray "%" on.
+        pos_str = str(pos_pct)
+    entry_str = str(action.get("entry", "TBD")).rstrip(".")
+    stop_loss_str = str(action.get("stop_loss", "TBD")).rstrip(".")
+    horizon_str = str(action.get("time_horizon", "TBD")).rstrip(".")
+    key_metric_str = str(action.get("key_metric_to_watch", "TBD")).rstrip(".")
     position_sizing = (
         f"Suggested position size: **{pos_str}**. "
-        f"Entry strategy: {action.get('entry', 'TBD')}. "
-        f"Stop-loss: {action.get('stop_loss', 'TBD')}. "
-        f"Time horizon: {action.get('time_horizon', 'TBD')}. "
-        f"Key metric to watch: {action.get('key_metric_to_watch', 'TBD')}."
+        f"Entry strategy: {entry_str}. "
+        f"Stop-loss: {stop_loss_str}. "
+        f"Time horizon: {horizon_str}. "
+        f"Key metric to watch: {key_metric_str}."
     )
 
     # Catalysts row.
@@ -1087,25 +1263,52 @@ def _map_v2_structured(analysis: dict, ticker: str) -> Dict[str, Any]:
     bull_case = _bullets(syn.get("bull_case") or [])
     bear_case = _bullets(syn.get("bear_case") or [])
 
+    # Fall back to context.shared_research bull/bear points when synthesis omits
+    # bull_case/bear_case entirely (observed on IONQ_analysis.json, 2026-08-01 —
+    # that run used thesis_drivers/tactical_overlays instead, which don't map to
+    # bullet arguments, but shared_research carries the same information).
+    # Capped at 5 items (matching schemas.py's bull_case/bear_case maxItems) so this
+    # fallback stays in the same length range as normal synthesis output — the
+    # case-grid's two-column layout does not paginate cleanly across pages.
+    shared_research = ctx.get("shared_research") or {}
+    if not bull_case and isinstance(shared_research, dict):
+        bull_case = _bullets((shared_research.get("bull_points") or [])[:5])
+    if not bear_case and isinstance(shared_research, dict):
+        bear_case = _bullets((shared_research.get("bear_points") or [])[:5])
+
+    # Options overlay - its own section (below Position Sizing), not folded into
+    # the Bear Case narrative. Previously appended to bear_case, which mixed a
+    # tactical hedging note into the thesis-level bear argument.
     overlay = syn.get("options_overlay") or []
+    options_overlay_section = ""
     if overlay:
-        overlay_lines = []
+        overlay_blocks = []
         for o in overlay[:2]:
             if not isinstance(o, dict):
                 continue
-            overlay_lines.append(
-                f"**{o.get('strategy', 'Options overlay')}** — {o.get('structure', '')}. "
-                f"When to use: {o.get('when_to_use', '')}. "
-                f"Risk: {o.get('risk_warning', 'Standard options risk')}."
+            structure = str(o.get("structure", "")).rstrip(".")
+            when_to_use = str(o.get("when_to_use", "")).rstrip(".")
+            risk_warning = str(o.get("risk_warning", "Standard options risk")).rstrip(".")
+            overlay_blocks.append(
+                f"**{o.get('strategy', 'Options overlay')}** — {structure}. "
+                f"When to use: {when_to_use}. "
+                f"Risk: {risk_warning}."
             )
-        if overlay_lines:
-            bear_case = (bear_case + "\n\n**Options overlay:** " + " ".join(overlay_lines)).strip()
+        if overlay_blocks:
+            options_overlay_section = (
+                "## Options Overlay\n\n"
+                "::: {.callout}\n"
+                + "\n\n".join(overlay_blocks) +
+                "\n:::\n\n"
+            )
 
     # Scenarios (base / bear / bull / killer).
     def _sc(name, prob_default):
         s = scenarios.get(name) or {}
+        prob = s.get("probability_pct")
+        prob = prob_default if prob is None else prob
         return (
-            str(int(round(float(s.get("probability_pct", prob_default))))),
+            str(int(round(float(prob)))),
             _fmt_price(s.get("price_target")),
             s.get("thesis") or "Assumptions TBD.",
         )
@@ -1116,7 +1319,9 @@ def _map_v2_structured(analysis: dict, ticker: str) -> Dict[str, Any]:
 
     overrides = {
         "TICKER":              ticker.upper(),
-        "TOPIC":               one_line or f"Multi-analyst research synthesis on {ticker}",
+        "TOPIC":               one_line or _first_sentence(narrative_fallback) or f"Multi-analyst research synthesis on {ticker}",
+        "VERDICT":             verdict or "HOLD",
+        "CONFIDENCE":          confidence,
         "EXECUTIVE_SUMMARY":   exec_summary,
         "MARKET_CONTEXT":      market_context,
         "CURRENT_PRICE":       _fmt_price(ctx.get("price")),
@@ -1140,6 +1345,7 @@ def _map_v2_structured(analysis: dict, ticker: str) -> Dict[str, Any]:
         "KILLER_PRICE":        killer_price,
         "KILLER_ASSUMPTIONS":  killer_ass,
         "RISK_MATRIX_ROWS":    risk_matrix_rows,
+        "OPTIONS_OVERLAY_SECTION": options_overlay_section,
         "POSITION_SIZING":     position_sizing,
         "SHORT_TERM_CATALYST": short_cat,
         "MEDIUM_TERM_CATALYST": medium_cat,
@@ -1217,6 +1423,8 @@ def _map_v1_prose(analysis: dict, ticker: str, language: str | None = None) -> D
     overrides = {
         "TICKER":              ticker.upper(),
         "TOPIC":               one_line or f"Multi-analyst research synthesis on {ticker}",
+        "VERDICT":             _translate_verdict(verdict) or "HOLD",
+        "CONFIDENCE":          confidence or "Medium",
         "EXECUTIVE_SUMMARY":   exec_sum,
         "MARKET_CONTEXT":      market,
         "BULL_CASE":           bull_prose or ("Positive factors and upside drivers." if language == "en" else "正向因素与上行动力。"),
