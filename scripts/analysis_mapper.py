@@ -1041,6 +1041,43 @@ def _normalize_v2_shape(syn: dict) -> dict:
     """
     syn = dict(syn)
 
+    # A malformed structured response observed on ALM (2026-08-12) put the
+    # synthesis fields inside one_line_summary as XML-like tags, despite the
+    # outer response itself being valid JSON. Recover those fields here so a
+    # report retains the actual CIO work rather than silently rendering a
+    # generic/partial template. This is deliberately tolerant of the stray
+    # quote the model sometimes places before a closing angle bracket.
+    embedded = syn.get("one_line_summary")
+    if isinstance(embedded, str) and "<" in embedded and "</" in embedded:
+        summary, _, _ = embedded.partition("</one_line_summary>")
+        if summary:
+            syn["one_line_summary"] = summary.strip()
+        for key in (
+            "bull_case", "bear_case", "scenarios", "risks", "action",
+            "disagreements", "conviction_distribution", "catalysts",
+            "options_overlay",
+        ):
+            if key in syn:
+                continue
+            match = re.search(rf'<{key}"?>(.*?)</{key}>', embedded, re.DOTALL)
+            if not match:
+                continue
+            try:
+                syn[key] = json.loads(match.group(1))
+            except json.JSONDecodeError:
+                continue
+        if "probability_weighted_target" not in syn:
+            match = re.search(
+                r'<probability_weighted_target"?>(.*?)</probability_weighted_target>',
+                embedded,
+                re.DOTALL,
+            )
+            if match:
+                try:
+                    syn["probability_weighted_target"] = float(match.group(1).strip())
+                except ValueError:
+                    pass
+
     scenarios = syn.get("scenarios")
     if isinstance(scenarios, list):
         by_name = {}
@@ -1053,9 +1090,16 @@ def _normalize_v2_shape(syn: dict) -> dict:
             by_name[name] = {
                 "probability_pct": s.get("probability_pct", s.get("prob_pct")),
                 "price_target": s.get("price_target"),
-                "thesis": s.get("rationale") or s.get("thesis"),
+                "thesis": s.get("rationale") or s.get("thesis") or s.get("drivers") or s.get("description"),
             }
         syn["scenarios"] = by_name
+    elif isinstance(scenarios, dict):
+        # Key-shape drift (2026-08-13, NBIS): scenarios is already a dict keyed by
+        # base/bear/bull/killer (matching schemas.py), but each entry uses
+        # "description" instead of "thesis" for the assumptions text.
+        for s in scenarios.values():
+            if isinstance(s, dict) and not s.get("thesis") and s.get("description"):
+                s["thesis"] = s["description"]
 
     if not isinstance(syn.get("action"), dict):
         sact = syn.get("suggested_action")
@@ -1073,6 +1117,88 @@ def _normalize_v2_shape(syn: dict) -> dict:
             # Free-form prose in the "action" field itself (e.g. NEE_analysis.json) —
             # surface it as the entry strategy rather than losing it entirely.
             syn["action"] = {"entry": syn["action"].strip()}
+        elif isinstance(syn.get("position_sizing"), dict):
+            # IREN variant (2026-12-01): "position_sizing" dict (recommended_pct/max_pct/
+            # scale_in_plan) plus an "entry_exit" dict (entry_zone_low/high, stop_loss,
+            # take_profit_1/2) instead of "action".
+            ps = syn["position_sizing"]
+            ee = syn.get("entry_exit") if isinstance(syn.get("entry_exit"), dict) else {}
+            size = ps.get("recommended_pct")
+            if size is not None and ps.get("max_pct") is not None:
+                size = f"{size}% (max {ps['max_pct']}%)"
+            entry_bits = []
+            if ee.get("entry_zone_low") is not None and ee.get("entry_zone_high") is not None:
+                entry_bits.append(f"${ee['entry_zone_low']}-${ee['entry_zone_high']} zone")
+            if ps.get("scale_in_plan"):
+                entry_bits.append(str(ps["scale_in_plan"]).strip())
+            stop = None
+            if ee.get("stop_loss") is not None:
+                stop = f"${ee['stop_loss']}" + (f" ({ee['stop_note']})" if ee.get("stop_note") else "")
+            tps = [f"${ee[k]}" for k in ("take_profit_1", "take_profit_2") if ee.get(k) is not None]
+            if tps:
+                stop = (stop + "; " if stop else "") + "take-profit " + " / ".join(tps)
+            pc = syn.get("positioning_check") if isinstance(syn.get("positioning_check"), dict) else {}
+            lines = pc.get("pre_registered_lines_for_feb_2027_print") or next(
+                (v for k, v in pc.items() if k.startswith("pre_registered") and isinstance(v, dict)), {})
+            metric = syn.get("key_metric_to_watch") or "; ".join(str(v) for v in lines.values()) or None
+            candidate_action = {
+                "position_size_pct": size,
+                "entry": "; ".join(entry_bits) or None,
+                "stop_loss": stop,
+                "time_horizon": "12 months (scenario horizon)",
+                "key_metric_to_watch": metric,
+            }
+            syn["action"] = {k: v for k, v in candidate_action.items() if v is not None}
+        elif "recommended_position_pct" in syn or isinstance(syn.get("entry_guidance"), dict):
+            # Neither "action" nor "suggested_action" present at all (e.g.
+            # NBIS_analysis.json, 2026-08-12) — position sizing lives in flat
+            # top-level "recommended_position_pct" + an "entry_guidance" dict
+            # (preferred_entry_zone/stretch_entry/stop_loss_reference) instead.
+            eg = syn.get("entry_guidance") or {}
+            entry_bits = []
+            zone = eg.get("preferred_entry_zone")
+            if isinstance(zone, list) and len(zone) == 2:
+                entry_bits.append(f"${zone[0]}-${zone[1]} preferred zone")
+            stretch = eg.get("stretch_entry")
+            if stretch is not None:
+                entry_bits.append(f"${stretch} stretch entry")
+            stop_ref = eg.get("stop_loss_reference")
+            candidate_action = {
+                "position_size_pct": syn.get("recommended_position_pct"),
+                "entry": ", ".join(entry_bits) if entry_bits else None,
+                "stop_loss": f"${stop_ref}" if stop_ref is not None else None,
+            }
+            syn["action"] = {k: v for k, v in candidate_action.items() if v is not None}
+        elif "position_pct" in syn or isinstance(syn.get("entry_guidance"), str):
+            # Second NBIS variant (2026-08-13, later same-day re-run): position
+            # sizing lives in flat "position_pct" (not "recommended_position_pct"),
+            # and "entry_guidance" is free-form prose (not a preferred_entry_zone/
+            # stretch_entry dict) that already reads as a complete entry strategy.
+            candidate_action = {
+                "position_size_pct": syn.get("position_pct"),
+                "entry": (syn.get("entry_guidance") or "").strip() or None,
+            }
+            syn["action"] = {k: v for k, v in candidate_action.items() if v is not None}
+        elif isinstance(syn.get("target_position_pct"), dict) or syn.get("tactical_bias"):
+            # Third NBIS-style variant (2026-08-16, SNDK): no "action"/"suggested_action"/
+            # "recommended_position_pct"/"position_pct" at all. Position sizing lives in a
+            # "target_position_pct" dict (low/high/max_cap_pct/rationale) and the entry
+            # strategy is a free-form "tactical_bias" string that already reads as one.
+            # No stop_loss/time_horizon field exists in this shape — leave those as TBD
+            # rather than fabricate them (see AGENTS.md: fabrication is worse than TBD).
+            tp = syn.get("target_position_pct") or {}
+            low, high, cap = tp.get("low"), tp.get("high"), tp.get("max_cap_pct")
+            if low is not None and high is not None:
+                pos_pct = f"{low:g}-{high:g}%" + (f" (hard cap {cap:g}%)" if cap is not None else "")
+            elif cap is not None:
+                pos_pct = f"up to {cap:g}%"
+            else:
+                pos_pct = None
+            candidate_action = {
+                "position_size_pct": pos_pct,
+                "entry": syn.get("tactical_bias"),
+            }
+            syn["action"] = {k: v for k, v in candidate_action.items() if v is not None}
         else:
             syn["action"] = {}
 
@@ -1137,14 +1263,43 @@ def _normalize_context_shape(ctx: dict) -> dict:
     "week_52_low" / "week_52_high" (underscore between "week" and "52") instead
     of the "week52_low" / "week52_high" _map_v2_structured expects. This is
     independent of the nested-price case above, so check it unconditionally.
+
+    Missing "price" key entirely (2026-08-13, NBIS): context.price is absent/None
+    (not a dict, not a usable number), and the current-price value instead lives
+    in a flat top-level "current_price" key. setdefault() alone can't fix this --
+    "price" key is present with value None, not absent -- so this needs an
+    explicit None-check, not setdefault.
     """
     ctx = dict(ctx)
+    # Yet another nested-price container name (2026-08-13, NBIS later same-day
+    # re-run): "price_data" instead of "price", with "fifty_two_week_low/high"
+    # spelled-out keys (same spelling already handled below for the "price" dict
+    # case) instead of "52_week_low/high".
+    price_data = ctx.get("price_data")
+    if isinstance(price_data, dict) and not isinstance(ctx.get("price"), dict):
+        ctx.setdefault("ytd_return_pct", price_data.get("ytd_return_pct"))
+        ctx.setdefault("week52_low", price_data.get("fifty_two_week_low"))
+        ctx.setdefault("week52_high", price_data.get("fifty_two_week_high"))
+        if ctx.get("price") is None:
+            ctx["price"] = price_data.get("current_price")
+    # Nested 52-week keys drift per run (2026-12-01, NVDA: "week52_low" nested
+    # inside "price"). Accept every spelling seen so far, first non-None wins.
+    def _first(d: dict, *keys):
+        return next((d[k] for k in keys if d.get(k) is not None), None)
+
+    low_keys = ("week52_low", "52_week_low", "fifty_two_week_low", "week_52_low")
+    high_keys = ("week52_high", "52_week_high", "fifty_two_week_high", "week_52_high")
     price = ctx.get("price")
     if isinstance(price, dict):
-        ctx.setdefault("ytd_return_pct", price.get("ytd_return_pct"))
-        ctx.setdefault("week52_low", price.get("52_week_low", price.get("fifty_two_week_low")))
-        ctx.setdefault("week52_high", price.get("52_week_high", price.get("fifty_two_week_high")))
-        ctx["price"] = price.get("current_price")
+        if ctx.get("ytd_return_pct") is None:
+            ctx["ytd_return_pct"] = price.get("ytd_return_pct")
+        if ctx.get("week52_low") is None:
+            ctx["week52_low"] = _first(price, *low_keys)
+        if ctx.get("week52_high") is None:
+            ctx["week52_high"] = _first(price, *high_keys)
+        ctx["price"] = _first(price, "current_price", "price", "last_close")
+    if ctx.get("price") is None:
+        ctx["price"] = ctx.get("current_price")
     ctx.setdefault("week52_low", ctx.get("week_52_low"))
     ctx.setdefault("week52_high", ctx.get("week_52_high"))
     valuation = ctx.get("valuation")
@@ -1174,15 +1329,20 @@ def _map_v2_structured(analysis: dict, ticker: str) -> Dict[str, Any]:
     # "conviction" is an alternate field name for confidence seen on some
     # synthesis shapes (WDC/TLN analysis JSONs, 2026-08-12) where "confidence"
     # is absent entirely.
-    confidence = (syn.get("confidence") or syn.get("conviction") or "Medium").strip()
+    # "overall_conviction" is a third confidence field name (NBIS, 2026-08-13,
+    # later same-day re-run) alongside "confidence" and "conviction".
+    confidence = (syn.get("confidence") or syn.get("conviction") or syn.get("overall_conviction") or "Medium").strip()
     one_line  = (syn.get("one_line_summary") or "").strip()
     # Some synthesis shapes (WDC/TLN, 2026-08-12) omit one_line_summary but carry
     # the same narrative under "bottom_line" or "thesis" instead. Without this,
     # TOPIC/EXECUTIVE_SUMMARY silently fall back to generic boilerplate even
-    # though a real synthesis narrative exists.
+    # though a real synthesis narrative exists. NBIS (2026-08-13) uses
+    # "verdict_note" for the same purpose.
     narrative_fallback = ""
     if not one_line:
-        narrative_fallback = str(syn.get("bottom_line") or syn.get("thesis") or "").strip()
+        narrative_fallback = str(
+            syn.get("bottom_line") or syn.get("thesis") or syn.get("verdict_note") or ""
+        ).strip()
     num_analysts = sum(
         1 for v in persp.values()
         if isinstance(v, dict) and "error" not in v
@@ -1200,9 +1360,11 @@ def _map_v2_structured(analysis: dict, ticker: str) -> Dict[str, Any]:
         exec_lines.append(narrative_fallback)
     conv_dist = syn.get("conviction_distribution") or {}
     if conv_dist:
+        def _cd(k):
+            return conv_dist.get(k, conv_dist.get(k.lower(), 0))
         exec_lines.append(
-            f"Conviction distribution: {conv_dist.get('High', 0)} High / "
-            f"{conv_dist.get('Medium', 0)} Medium / {conv_dist.get('Low', 0)} Low."
+            f"Conviction distribution: {_cd('High')} High / "
+            f"{_cd('Medium')} Medium / {_cd('Low')} Low."
         )
     pwt = syn.get("probability_weighted_target")
     if pwt is not None:
