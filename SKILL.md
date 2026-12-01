@@ -114,3 +114,4 @@ python3 Skills/alpha-generator/scripts/generate_report.py --ticker AAPL --topic 
 - Stylesheet: `Skills/alpha-generator/templates/report.css` (navy/gold institutional design system — see `AGENTS.md` "Report template redesign" for the full rationale)
 - Fonts: `Skills/alpha-generator/assets/fonts/` (EB Garamond, Inter — referenced by absolute path in `report.css`; do not delete)
 - Generator script: `Skills/alpha-generator/scripts/generate_report.py`
+- Pre-event positioning check: `Skills/alpha-generator/scripts/positioning_check.py TICKER --event YYYY-MM-DD --pc X` (two-week price path, 3-month/YTD run, volume ratio; classifies the "buy the rumor, sell the news" quadrant). Run before any scenario table on a scheduled catalyst; rules and scorecards in `references/forecast-calibration-log.md`.
