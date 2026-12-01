@@ -350,7 +350,9 @@ table:nth-of-type(3) {
 }
 /* 2026-12-01: v2 synthesis emits Impact as a full sentence (IREN: up to
    180 chars) and Severity as one word (High/Severe/Medium-High), so
-   Impact gets the wide column and is left-aligned at normal weight. */
+   Impact gets the wide column and is left-aligned at normal weight.
+   Schema v3 (2026-12-01): Impact holds 'Medium (−22%)' plus the basis
+   sentence; Prob./Severity hold a bucket word over a % — same widths fit. */
 table:nth-of-type(3) col:nth-child(1) { width: 34% !important; }
 table:nth-of-type(3) col:nth-child(2) { width: 10% !important; }
 table:nth-of-type(3) col:nth-child(3) { width: 43% !important; }

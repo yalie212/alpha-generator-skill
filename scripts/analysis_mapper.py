@@ -1013,6 +1013,91 @@ def _first_sentence(text: str, max_len: int = 180) -> str:
     return sentence
 
 
+# v3 risk-matrix bucket thresholds. Keep in sync with RISK_*_BUCKETS in
+# Skills/investment-analyst/scripts/schemas.py (not imported: the skills are
+# deployed independently and a cross-skill import would make one break the other).
+_IMPACT_BUCKETS = ((25, "High"), (10, "Medium"), (0, "Low"))
+_SEVERITY_BUCKETS = ((8, "High"), (3, "Medium"), (0, "Low"))
+
+
+def _num(value):
+    if isinstance(value, bool):
+        return None
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def _abs_bucket(value, thresholds):
+    for floor, label in thresholds:
+        if abs(value) >= floor:
+            return label
+    return thresholds[-1][1]
+
+
+def _fmt_risk_pct(value, signed=False):
+    """-18.0 -> '−18%', -7.25 -> '−7.3%'. Uses a true minus sign for print."""
+    text = f"{abs(value):.0f}" if float(value).is_integer() else f"{abs(value):.1f}"
+    if signed and value < 0:
+        return f"\u2212{text}%"
+    return f"{text}%"
+
+
+def _cell(text) -> str:
+    return str(text).replace("|", "\\|").replace("\n", " ").strip()
+
+
+def _format_v3_risk_rows(risks: list) -> list[str] | None:
+    """Render schema v3 numeric risks, or None if the list isn't v3-shaped.
+
+    v3 items carry probability_pct, impact_pct (negative % drawdown to equity
+    value) and impact_basis. Buckets and expected_loss_pct are normally
+    derived by investment-analyst; they are re-derived here when missing so a
+    hand-edited or partially validated file still renders. Rows are sorted
+    worst expected loss first.
+    """
+    items = [r for r in risks if isinstance(r, dict)]
+    if not items or not any(_num(r.get("impact_pct")) is not None for r in items):
+        return None
+
+    rows = []
+    for r in items:
+        prob = _num(r.get("probability_pct"))
+        impact = _num(r.get("impact_pct"))
+        if prob is None or impact is None:
+            continue
+        impact = -abs(impact)
+        el = _num(r.get("expected_loss_pct"))
+        if el is None:
+            el = prob * impact / 100
+        rows.append((el, r, prob, impact))
+    rows.sort(key=lambda x: x[0])
+
+    out = []
+    for el, r, prob, impact in rows[:5]:
+        prob_b = r.get("probability") or _pct_to_bucket(prob)
+        impact_b = r.get("impact") or _abs_bucket(impact, _IMPACT_BUCKETS)
+        sev_b = r.get("severity") or _abs_bucket(el, _SEVERITY_BUCKETS)
+        basis = _cell(r.get("impact_basis") or "")
+        impact_cell = f"**{impact_b} ({_fmt_risk_pct(impact, signed=True)})**"
+        if basis:
+            impact_cell += f"<br>{basis}"
+        out.append(
+            f"| {_cell(r.get('risk', 'TBD'))} "
+            f"| {prob_b}<br>{_fmt_risk_pct(prob)} "
+            f"| {impact_cell} "
+            f"| {sev_b}<br>{_fmt_risk_pct(el, signed=True)} |"
+        )
+    return out
+
+
+RISK_MATRIX_V3_NOTE = (
+    "*Impact is the estimated drawdown to equity value if the risk occurs. "
+    "Severity ranks expected loss (probability × impact); rows are sorted worst first.*"
+)
+
+
 def _pct_to_bucket(pct):
     """Map a numeric probability_pct onto the Low/Medium/High enum the risk table expects."""
     try:
@@ -1379,20 +1464,24 @@ def _map_v2_structured(analysis: dict, ticker: str) -> Dict[str, Any]:
         market_bits.extend(macro.get("concerns") or [])
     market_context = _bullets(market_bits[:4]) or (ctx.get("narrative") or "")
 
-    # Risk matrix
-    risk_rows = []
-    for r in risks[:5]:
-        if not isinstance(r, dict):
-            continue
-        risk_rows.append(
-            f"| {r.get('risk', 'TBD')} | {r.get('probability', 'Medium')} "
-            f"| {r.get('impact', 'Medium')} | {r.get('severity', 'Medium')} |"
-        )
+    # Risk matrix. Schema v3 risks are numeric; v2 risks are bucket words.
     risk_header = (
         "| Risk | Prob. | Impact | Severity |\n"
         "| --- | --- | --- | --- |"
     )
-    risk_matrix_rows = "\n".join([risk_header, *risk_rows]) if risk_rows else f"{risk_header}\n| TBD | TBD | TBD | TBD |"
+    v3_rows = _format_v3_risk_rows(risks)
+    if v3_rows:
+        risk_matrix_rows = "\n".join([risk_header, *v3_rows]) + "\n\n" + RISK_MATRIX_V3_NOTE
+    else:
+        risk_rows = []
+        for r in risks[:5]:
+            if not isinstance(r, dict):
+                continue
+            risk_rows.append(
+                f"| {r.get('risk', 'TBD')} | {r.get('probability', 'Medium')} "
+                f"| {r.get('impact', 'Medium')} | {r.get('severity', 'Medium')} |"
+            )
+        risk_matrix_rows = "\n".join([risk_header, *risk_rows]) if risk_rows else f"{risk_header}\n| TBD | TBD | TBD | TBD |"
 
     # Position sizing paragraph.
     pos_pct = action.get("position_size_pct")

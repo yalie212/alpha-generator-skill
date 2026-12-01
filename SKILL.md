@@ -76,7 +76,7 @@ Reports follow this sections:
 3. **Asset Overview** — Fundamental snapshot (price, YTD, valuation)
 4. **Bull Case / Bear Case**
 5. **Scenario Analysis** — Base / Bear / Bull / Thesis Killer (4-box)
-6. **Risk Matrix** — Probability × Impact table
+6. **Risk Matrix** — Probability × Impact table. With investment-analyst schema v3 it shows probability %, impact as % drawdown to equity value with its basis, and severity as expected loss, sorted worst first
 7. **Position Sizing Guidance**
 8. **Disclaimer**
 
