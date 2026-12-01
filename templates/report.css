@@ -332,10 +332,8 @@ table:nth-of-type(2) col:nth-child(4) { width: 59% !important; }
 /* Risk Matrix (table 3): Probability / Impact / Severity columns are short
    tags — center them; Risk + Mitigation stay left for readability. */
 table:nth-of-type(3) th:nth-child(2),
-table:nth-of-type(3) th:nth-child(3),
 table:nth-of-type(3) th:nth-child(4),
 table:nth-of-type(3) td:nth-child(2),
-table:nth-of-type(3) td:nth-child(3),
 table:nth-of-type(3) td:nth-child(4) {
   text-align: center;
   font-weight: 600;
@@ -350,10 +348,13 @@ table:nth-of-type(3) td:first-child { font-weight: 600; color: var(--navy); }
 table:nth-of-type(3) {
   table-layout: fixed;
 }
+/* 2026-12-01: v2 synthesis emits Impact as a full sentence (IREN: up to
+   180 chars) and Severity as one word (High/Severe/Medium-High), so
+   Impact gets the wide column and is left-aligned at normal weight. */
 table:nth-of-type(3) col:nth-child(1) { width: 34% !important; }
 table:nth-of-type(3) col:nth-child(2) { width: 10% !important; }
-table:nth-of-type(3) col:nth-child(3) { width: 14% !important; }
-table:nth-of-type(3) col:nth-child(4) { width: 42% !important; }
+table:nth-of-type(3) col:nth-child(3) { width: 43% !important; }
+table:nth-of-type(3) col:nth-child(4) { width: 13% !important; }
 
 /* Catalysts & Timeline (table 4): timeframe column reads as a label.
    Pandoc's default colgroup gives this 2-column table a 50/50 split, but
