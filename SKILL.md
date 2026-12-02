@@ -71,14 +71,18 @@ markdown.
 
 Reports follow this sections:
 
-1. **Executive Summary** — 1-paragraph verdict with key metrics
+1. **Executive Summary** — 1-paragraph verdict with key metrics. When the investment-analyst filings gate capped the result, the verdict badge says so ("Capped by filings gate (caution): STRONG BUY → BUY · max position 3% · trigger: …")
 2. **Market Context** — Geopolitical/macro drivers
-3. **Asset Overview** — Fundamental snapshot (price, YTD, valuation)
+3. **Asset Overview** — Fundamental snapshot (price, YTD, valuation), plus a "Filing Metric" table from SEC XBRL when the Filings analyst ran: TTM FCF and margin, net debt, debt due in 12/24 months, YoY share change, stock-based comp % of revenue, receivables days now vs a year ago
 4. **Bull Case / Bear Case**
 5. **Scenario Analysis** — Base / Bear / Bull / Thesis Killer (4-box)
-6. **Risk Matrix** — Probability × Impact table. With investment-analyst schema v3 it shows probability %, impact as % drawdown to equity value with its basis, and severity as expected loss, sorted worst first
-7. **Position Sizing Guidance**
-8. **Disclaimer**
+6. **SEC Filings Review** — the Filings analyst's summary and its Critical/High/Medium red flags (max 6), each linked to the sec.gov filing. Flags the code added without analyst review are marked "(code-detected)". Tickers without SEC filings get a one-line note; files that predate the Filings analyst omit the section
+7. **Risk Matrix** — Probability × Impact table. With investment-analyst schema v3 it shows probability %, impact as % drawdown to equity value with its basis, and severity as expected loss, sorted worst first
+8. **Position Sizing Guidance** — states the filings-gate maximum when a gate is active
+9. **Catalysts & Timeline** — plus a "From filings" list of dated events disclosed in filings (maturities, lockups, convert windows, next 10-Q)
+10. **Disclaimer** — names SEC EDGAR as the filing-data source and retrieval date
+
+The SEC EDGAR contact address (`SEC_EDGAR_CONTACT`) never appears in a report: investment-analyst keeps it out of the JSON, and `generate_report.py`'s `redact_sec_contact()` strips it from the markdown before the PDF is built as a backstop.
 
 ## AI Model
 

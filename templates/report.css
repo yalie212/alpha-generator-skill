@@ -417,3 +417,48 @@ table:nth-of-type(4) td:first-child {
   font-style: italic;
   color: var(--slate);
 }
+
+/* ---------------------------------------------------------------------
+   SEC filings (2026-12-01). Every filings table sits inside its own
+   fenced div (.filings-snapshot, .filings-review), so the positional
+   table:nth-of-type(2..4) rules above still count only the four
+   top-level tables. Inside a div each table is nth-of-type(1), which
+   right-aligns non-first columns: fine for the snapshot, overridden for
+   the red-flags table below.
+   --------------------------------------------------------------------- */
+.verdict-badge .gate-note {
+  display: block;
+  margin-top: 4pt;
+  font-size: 8.5pt;
+  font-weight: 600;
+  color: var(--sell);
+  letter-spacing: 0.01em;
+}
+.table-source {
+  display: block;
+  margin-top: -6pt;
+  font-size: 7.5pt;
+  color: var(--slate);
+  font-style: italic;
+}
+.filings-snapshot table { margin-top: 8pt; }
+.filings-snapshot td:first-child { color: var(--navy); font-weight: 600; }
+
+.filings-review table { table-layout: fixed; }
+.filings-review col:nth-child(1) { width: 11% !important; }
+.filings-review col:nth-child(2) { width: 25% !important; }
+.filings-review col:nth-child(3) { width: 46% !important; }
+.filings-review col:nth-child(4) { width: 18% !important; }
+.filings-review td, .filings-review th {
+  text-align: left !important;
+  font-variant-numeric: normal;
+}
+.filings-review td { font-size: 8.5pt; }
+.filings-review td:nth-child(2) { font-weight: 600; color: var(--navy); }
+.filings-review td:nth-child(4) a { color: var(--navy); word-break: break-word; }
+
+.filing-catalysts { margin-top: 6pt; font-size: 9pt; }
+.filing-catalysts ul { margin-top: 2pt; }
+/* Keep the one-line sign-off with the paragraph above it rather than
+   stranding it alone on a new page. */
+.disclosures p:last-of-type { break-before: avoid; page-break-before: avoid; }

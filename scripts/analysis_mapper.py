@@ -11,6 +11,8 @@ fill-or-warn behavior.
 
 import json
 import re
+import sys
+from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 
@@ -1000,6 +1002,12 @@ def _bullets(lines):
     return "; ".join(items[:-1]) + "; and " + items[-1] + "."
 
 
+def _lead_sentences(text: str, n: int = 3) -> str:
+    """First n sentences of a summary, for the report headline (BN-style length)."""
+    parts = re.split(r"(?<=[.!?])\s+(?=[A-Z$])", (text or "").strip())
+    return " ".join(parts[:n]).strip()
+
+
 def _first_sentence(text: str, max_len: int = 180) -> str:
     """Extract a short lead sentence from a longer narrative paragraph, for use
     in headings/topic lines where the full paragraph would be too long."""
@@ -1096,6 +1104,227 @@ RISK_MATRIX_V3_NOTE = (
     "*Impact is the estimated drawdown to equity value if the risk occurs. "
     "Severity ranks expected loss (probability × impact); rows are sorted worst first.*"
 )
+
+
+# ---------------------------------------------------------------------------
+# SEC filings (investment-analyst Filings analyst, 2026-12-01)
+# ---------------------------------------------------------------------------
+#
+# Inputs, all optional (older files have none of them):
+#   context.filings          digest: metrics, debt_maturities, red_flags, upcoming, gate
+#   perspectives["Filings"]  full analyst output; red_flags carry source="edgar.py"
+#                            when code added a flag the analyst didn't review
+#   synthesis.filings_gate   level, reasons, max_position_pct, verdict_cap, changes
+#   filings_data             raw EDGAR pull; only fetched_at is used here
+# The SEC contact address is never read from any of these.
+
+FILINGS_SEVERITY_SHOWN = ("Critical", "High", "Medium")
+FILINGS_MAX_FLAG_ROWS = 6
+FILINGS_DETAIL_CHARS = 240
+_LEVEL_TO_SEVERITY = {"block": "Critical", "caution": "High"}
+
+
+def _fmt_usd_short(v) -> str | None:
+    n = _num(v)
+    if n is None:
+        return None
+    sign = "−" if n < 0 else ""
+    a = abs(n)
+    if a >= 1e12:
+        body = f"${a/1e12:.2f}T"
+    elif a >= 1e9:
+        body = f"${a/1e9:.2f}B"
+    elif a >= 1e6:
+        body = f"${a/1e6:.1f}M"
+    else:
+        body = f"${a:,.0f}"
+    return sign + body
+
+
+def _fmt_signed_pct(v, digits=1) -> str | None:
+    n = _num(v)
+    if n is None:
+        return None
+    return f"{'+' if n > 0 else '−' if n < 0 else ''}{abs(n):.{digits}f}%"
+
+
+def _truncate_words(text: str, limit: int) -> str:
+    text = " ".join(str(text or "").split())
+    if len(text) <= limit:
+        return text
+    cut = text[:limit].rsplit(" ", 1)[0].rstrip(",;:—-")
+    return cut + "…"
+
+
+def _filings_flags(ctx_filings: dict, filings_persp: dict | None) -> tuple[list[dict], bool]:
+    """Red flags to render, worst first. Returns (flags, analyst_ran)."""
+    analyst_ran = isinstance(filings_persp, dict) and "error" not in filings_persp \
+        and isinstance(filings_persp.get("red_flags"), list)
+    raw = filings_persp["red_flags"] if analyst_ran else (ctx_filings.get("red_flags") or [])
+    flags = []
+    for f in raw:
+        if not isinstance(f, dict):
+            continue
+        sev = f.get("severity") or _LEVEL_TO_SEVERITY.get(f.get("level"), "Medium")
+        flags.append({
+            "severity": sev,
+            "flag": f.get("flag") or "Unnamed flag",
+            "detail": f.get("detail") or (
+                f"Detected by code from the {f.get('form') or 'filing'} filing index; "
+                "open the filing for details."),
+            "form": f.get("form") or "Filing",
+            "filing_date": f.get("filing_date") or "",
+            "url": f.get("url") or "",
+            "code_only": (not analyst_ran) or f.get("source") == "edgar.py",
+        })
+    order = {s: i for i, s in enumerate(("Critical", "High", "Medium", "Low"))}
+    flags.sort(key=lambda x: order.get(x["severity"], 9))
+    return flags, analyst_ran
+
+
+def _format_filings_section(ctx_filings: dict | None, filings_persp: dict | None) -> str:
+    """'SEC Filings Review' section, or '' when the file predates the Filings analyst."""
+    if not isinstance(ctx_filings, dict):
+        return ""
+    if not ctx_filings.get("available"):
+        reason = ctx_filings.get("reason") or "no SEC filings found for this ticker"
+        return ("## SEC Filings Review\n\n"
+                f"*No SEC filings were reviewed: {_truncate_words(reason, 200)}*\n\n")
+
+    flags, analyst_ran = _filings_flags(ctx_filings, filings_persp)
+    shown = [f for f in flags if f["severity"] in FILINGS_SEVERITY_SHOWN][:FILINGS_MAX_FLAG_ROWS]
+    omitted = len(flags) - len(shown)
+
+    parts = ["## SEC Filings Review", ""]
+    summary = (filings_persp or {}).get("filing_summary") if analyst_ran else None
+    if summary:
+        parts += [str(summary).strip(), ""]
+    elif not analyst_ran:
+        parts += ["*The Filings analyst did not run; the flags below were detected by code "
+                  "from the EDGAR filing index and document text, without analyst review.*", ""]
+
+    if shown:
+        rows = ["| Severity | Flag | Detail | Source |", "| --- | --- | --- | --- |"]
+        for f in shown:
+            flag = _cell(f["flag"]) + (" *(code-detected)*" if f["code_only"] else "")
+            source = _cell(f"{f['form']} {f['filing_date']}".strip())
+            if f["url"].startswith("http"):
+                source = f"[{source}]({f['url']})"
+            sev = f"**{f['severity']}**" if f["severity"] == "Critical" else f["severity"]
+            rows.append(f"| {sev} | {flag} | {_cell(_truncate_words(f['detail'], FILINGS_DETAIL_CHARS))} | {source} |")
+        parts += ["::: {.filings-review}", *rows, ":::", ""]
+    else:
+        parts += ["*No Critical, High or Medium red flags in the reviewed filings.*", ""]
+
+    if omitted > 0:
+        parts += [f"*{omitted} lower-severity or additional flag(s) omitted; "
+                  "the full list is in the analysis JSON.*", ""]
+    return "\n".join(parts) + "\n"
+
+
+def _format_filings_snapshot(ctx_filings: dict | None, filings_data: dict | None) -> str:
+    """XBRL fundamentals table for the Asset Overview's FUNDAMENTAL_SNAPSHOT slot."""
+    if not isinstance(ctx_filings, dict) or not ctx_filings.get("available"):
+        return ""
+    m = ctx_filings.get("metrics") or {}
+    rows = []
+
+    fcf = _fmt_usd_short(m.get("fcf_ttm_usd"))
+    if fcf:
+        margin = _fmt_signed_pct(m.get("fcf_margin_pct"))
+        rows.append(("TTM free cash flow", f"{fcf} ({margin} margin)" if margin else fcf))
+    nd = _fmt_usd_short(m.get("net_debt_usd"))
+    if nd:
+        rows.append(("Net debt" if not nd.startswith("−") else "Net cash", nd.lstrip("−")))
+    mat = ctx_filings.get("debt_maturities") or {}
+    n12, y2 = _num(mat.get("next_12m")), _num(mat.get("year_2"))
+    if n12 is not None:
+        due24 = n12 + (y2 or 0)
+        rows.append(("Debt due next 12 / 24 months",
+                     f"{_fmt_usd_short(n12)} / {_fmt_usd_short(due24)}"))
+    sc = _fmt_signed_pct(m.get("share_change_yoy_pct"))
+    if sc:
+        rows.append(("Share count change (YoY)", sc))
+    sbc = _num(m.get("sbc_pct_revenue"))
+    if sbc is not None:
+        rows.append(("Stock-based comp", f"{sbc:.1f}% of revenue"))
+    dso, dso_1y = _num(m.get("dso_days")), _num(m.get("dso_days_1y_ago"))
+    if dso is not None:
+        rows.append(("Receivables days (DSO)",
+                     f"{dso:.0f} ({dso_1y:.0f} a year ago)" if dso_1y is not None else f"{dso:.0f}"))
+    if not rows:
+        return ""
+
+    period = None
+    rev = ((filings_data or {}).get("metrics") or {}).get("revenue_ttm")
+    if isinstance(rev, dict):
+        period = rev.get("period_end")
+    source = "Source: SEC XBRL" + (f", TTM to {period}" if period else "")
+    table = ["| Filing Metric | Value |", "| --- | --- |",
+             *[f"| {_cell(k)} | {_cell(v)} |" for k, v in rows]]
+    return "\n".join(["::: {.filings-snapshot}", *table, ":::", "",
+                      f"<span class=\"table-source\">{source}</span>", ""])
+
+
+def _format_gate_note(gate: dict | None) -> str:
+    """Line inside the verdict badge explaining a filings-gate cap, or ''."""
+    if not isinstance(gate, dict) or gate.get("level") in (None, "none"):
+        return ""
+    level = gate["level"]
+    reasons = gate.get("reasons") or []
+    trig = "; ".join(
+        f"{r.get('flag')} ({' '.join(x for x in (r.get('form'), r.get('filing_date')) if x)})"
+        for r in reasons[:2] if isinstance(r, dict))
+    changes = gate.get("changes") or []
+    verdict_change = next((c for c in changes if c.startswith("verdict ")), None)
+    head = (f"Capped by filings gate ({level}): {verdict_change[len('verdict '):]}"
+            if verdict_change else f"Filings gate: {level}")
+    cap = gate.get("max_position_pct")
+    tail = f" · max position {cap:g}%" if isinstance(cap, (int, float)) else ""
+    trig_txt = f" · trigger: {_cell(trig)}" if trig else ""
+    return f"<span class=\"gate-note\">{head.replace('->', '→')}{tail}{trig_txt}</span>"
+
+
+def _format_filing_catalysts(ctx_filings: dict | None, limit: int = 5) -> str:
+    """'From filings' list under Catalysts & Timeline, or ''."""
+    if not isinstance(ctx_filings, dict):
+        return ""
+    items = [u for u in (ctx_filings.get("upcoming") or [])
+             if isinstance(u, dict) and u.get("date") and u.get("event")]
+    if not items:
+        return ""
+    items.sort(key=lambda u: str(u["date"]))
+    lines = [f"- **{_cell(u['date'])}** — {_cell(_truncate_words(u['event'], 170))}"
+             for u in items[:limit]]
+    return "\n".join(["::: {.filing-catalysts}", "**From filings**", "", *lines, ":::", ""])
+
+
+def _format_data_sources_note(filings_data: dict | None) -> str:
+    if not isinstance(filings_data, dict) or not filings_data.get("available"):
+        return ""
+    fetched = str(filings_data.get("fetched_at") or "")[:10]
+    when = f", retrieved {fetched}" if fetched else ""
+    return ("Filing data and filing-derived metrics come from SEC EDGAR (XBRL company facts "
+            f"and filing documents){when}; red flags cite the filing they came from.")
+
+
+_CONTRACT_DIR = Path(__file__).resolve().parents[2] / "investment-analyst" / "scripts"
+try:
+    if str(_CONTRACT_DIR) not in sys.path:
+        sys.path.append(str(_CONTRACT_DIR))
+    import synthesis_contract as _contract
+except ImportError:  # investment-analyst not installed; the local normalizers still run
+    _contract = None
+
+_DATED_ITEM = re.compile(r"(?:^|;\s+)((?:\d{4}(?:-[\dQq]{1,2}){0,2}|ongoing|early|mid|late)[\w -]{0,12}?):\s+")
+
+
+def _format_catalyst_cell(text) -> str:
+    """'2026-12-10: event; 2027-Q1: event' -> one '**date** — event' line per item."""
+    text = str(text or "").strip()
+    if len(_DATED_ITEM.findall(text)) < 2:
+        return text
+    return _DATED_ITEM.sub(lambda m: ("" if m.start() == 0 else "<br>") + f"**{m.group(1)}** — ", text)
 
 
 def _pct_to_bucket(pct):
@@ -1399,12 +1628,22 @@ def _map_v2_structured(analysis: dict, ticker: str) -> Dict[str, Any]:
     ctx = analysis.get("context") or {}
     if not isinstance(ctx, dict):
         ctx = {}
+    if _contract is not None:
+        ctx, _ = _contract.coerce_context(ctx)
     ctx = _normalize_context_shape(ctx)
     syn = analysis.get("synthesis") or {}
     if not isinstance(syn, dict):
         syn = {}
+    if _contract is not None:
+        # The producer's own coercion (investment-analyst/scripts/synthesis_contract.py)
+        # runs first, so JSON saved before analyze.py coerced on write renders the same.
+        syn, _ = _contract.coerce_synthesis(syn)
     syn = _normalize_v2_shape(syn)
     persp = analysis.get("perspectives") or {}
+    ctx_filings = ctx.get("filings") if isinstance(ctx.get("filings"), dict) else None
+    filings_persp = persp.get("Filings") if isinstance(persp.get("Filings"), dict) else None
+    filings_data = analysis.get("filings_data") if isinstance(analysis.get("filings_data"), dict) else None
+    gate = syn.get("filings_gate") if isinstance(syn.get("filings_gate"), dict) else None
 
     scenarios = syn.get("scenarios") or {}
     action    = syn.get("action") or {}
@@ -1485,7 +1724,10 @@ def _map_v2_structured(analysis: dict, ticker: str) -> Dict[str, Any]:
 
     # Position sizing paragraph.
     pos_pct = action.get("position_size_pct")
-    if pos_pct is None:
+    gate_cap = gate.get("max_position_pct") if gate and gate.get("level") not in (None, "none") else None
+    if pos_pct is None and gate_cap is not None and verdict.upper() not in ("SELL", "STRONG SELL"):
+        pos_str = f"up to {gate_cap:g}% (filings-gate cap)"
+    elif pos_pct is None:
         pos_str = "0%" if verdict.upper() in ("SELL", "STRONG SELL") else "TBD"
     elif isinstance(pos_pct, (int, float)):
         pos_str = f"{pos_pct}%"
@@ -1504,11 +1746,17 @@ def _map_v2_structured(analysis: dict, ticker: str) -> Dict[str, Any]:
         f"Time horizon: {horizon_str}. "
         f"Key metric to watch: {key_metric_str}."
     )
+    if gate_cap is not None:
+        position_sizing += (
+            f" Filings gate ({gate['level']}): maximum {gate_cap:g}% of portfolio until the "
+            "flagged filing issue is resolved; see SEC Filings Review."
+        )
 
     # Catalysts row.
     short_cat  = catalysts.get("short_term")  or action.get("key_metric_to_watch") or "Upcoming earnings and near-term execution."
     medium_cat = catalysts.get("medium_term") or "Sector rotation and 2-3 quarter earnings trajectory."
     long_cat   = catalysts.get("long_term")   or "Structural industry trends and multi-year capex cycle."
+    short_cat, medium_cat, long_cat = (_format_catalyst_cell(c) for c in (short_cat, medium_cat, long_cat))
 
     # Options overlay - append to Bear/Bull cases if present.
     bull_case = _bullets(syn.get("bull_case") or [])
@@ -1570,7 +1818,7 @@ def _map_v2_structured(analysis: dict, ticker: str) -> Dict[str, Any]:
 
     overrides = {
         "TICKER":              ticker.upper(),
-        "TOPIC":               one_line or _first_sentence(narrative_fallback) or f"Multi-analyst research synthesis on {ticker}",
+        "TOPIC":               _lead_sentences(one_line) or _first_sentence(narrative_fallback) or f"Multi-analyst research synthesis on {ticker}",
         "VERDICT":             verdict or "HOLD",
         "CONFIDENCE":          confidence,
         "EXECUTIVE_SUMMARY":   exec_summary,
@@ -1597,6 +1845,11 @@ def _map_v2_structured(analysis: dict, ticker: str) -> Dict[str, Any]:
         "KILLER_ASSUMPTIONS":  killer_ass,
         "RISK_MATRIX_ROWS":    risk_matrix_rows,
         "OPTIONS_OVERLAY_SECTION": options_overlay_section,
+        "FILINGS_SECTION":     _format_filings_section(ctx_filings, filings_persp),
+        "FUNDAMENTAL_SNAPSHOT": _format_filings_snapshot(ctx_filings, filings_data),
+        "VERDICT_GATE_NOTE":   _format_gate_note(gate),
+        "FILINGS_CATALYSTS":   _format_filing_catalysts(ctx_filings),
+        "DATA_SOURCES_NOTE":   _format_data_sources_note(filings_data),
         "POSITION_SIZING":     position_sizing,
         "SHORT_TERM_CATALYST": short_cat,
         "MEDIUM_TERM_CATALYST": medium_cat,

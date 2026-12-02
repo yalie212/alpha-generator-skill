@@ -158,6 +158,11 @@ def fill_template(ticker, topic, overrides=None):
         "KILLER_ASSUMPTIONS": overrides.get("KILLER_ASSUMPTIONS", "Low-probability, high-impact thesis killer."),
         "RISK_MATRIX_ROWS": overrides.get("RISK_MATRIX_ROWS", risk_matrix_default),
         "OPTIONS_OVERLAY_SECTION": overrides.get("OPTIONS_OVERLAY_SECTION", ""),
+        # Filings analyst slots (2026-12-01). Empty for files that predate it.
+        "VERDICT_GATE_NOTE": overrides.get("VERDICT_GATE_NOTE", ""),
+        "FILINGS_SECTION": overrides.get("FILINGS_SECTION", ""),
+        "FILINGS_CATALYSTS": overrides.get("FILINGS_CATALYSTS", ""),
+        "DATA_SOURCES_NOTE": overrides.get("DATA_SOURCES_NOTE", ""),
         "POSITION_SIZING": overrides.get(
             "POSITION_SIZING",
             "Based on the risk profile and scenario analysis, a weighting of 5-15% "
@@ -190,7 +195,22 @@ def fill_template(ticker, topic, overrides=None):
 REPORT_CSS_PATH = Path(__file__).parent.parent / "templates" / "report.css"
 
 
+def redact_sec_contact(md_content: str) -> str:
+    """Strip the SEC EDGAR contact address from the report if it ever leaks in.
+
+    investment-analyst sends SEC_EDGAR_CONTACT only in request headers and
+    redacts it from its JSON, so this should never fire. It protects reports
+    rendered from older or hand-edited analysis files.
+    """
+    contact = os.environ.get("SEC_EDGAR_CONTACT", "").strip()
+    if not contact or contact.lower() not in md_content.lower():
+        return md_content
+    print("Warning: SEC contact address found in report content; redacted.", file=sys.stderr)
+    return re.sub(re.escape(contact), "[redacted]", md_content, flags=re.IGNORECASE)
+
+
 def render_markdown_to_pdf(md_content, output_pdf_path):
+    md_content = redact_sec_contact(md_content)
     md_path = output_pdf_path.with_suffix(".md")
     md_path.write_text(md_content)
 
